@@ -4,6 +4,18 @@ metadata:
   name: main-rules-alert-config
   namespace: monitoring
 spec:
+  route:
+    receiver: "email"
+    groupBy: ["alertname", "instance"]
+    groupWait: 30s
+    groupInterval: 5m
+    repeatInterval: 12h
+    routes:
+      - matchers:
+          - name: alertname
+            value: HostHighCpuLoad
+        receiver: "email"
+        repeatInterval: 10m
   receivers:
     - name: "email"
       emailConfigs:

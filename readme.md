@@ -255,7 +255,48 @@ After a short while, the operator reloads Prometheus and the rule shows up under
 
 Prometheus decides when an alert fires, and Alertmanager decides who gets notified and how. With the operator, Alertmanager is configured with an `AlertmanagerConfig` resource, defined in [alert-manager-configuration.yaml](alert-manager-configuration.yaml).
 
-The configuration defines an `email` receiver that sends notifications through Gmail's SMTP server (`smtp.gmail.com:587`). The password is not written in the file. Instead, `authPassword` points to the `password` key of a Kubernetes Secret called `gmail-auth`.
+```yaml
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: AlertmanagerConfig
+metadata:
+  name: main-rules-alert-config
+  namespace: monitoring
+spec:
+  route:
+    receiver: "email"
+    groupBy: ["alertname", "instance"]
+    groupWait: 30s
+    groupInterval: 5m
+    repeatInterval: 12h
+    routes:
+      - matchers:
+          - name: alertname
+            value: HostHighCpuLoad
+        receiver: "email"
+        repeatInterval: 10m
+  receivers:
+    - name: "email"
+      emailConfigs:
+        - to: "<your-email>"
+          from: "<your-email>"
+          smarthost: "smtp.gmail.com:587"
+          authUsername: "<your-email>"
+          authIdentity: "<your-email>"
+          authPassword:
+            name: gmail-auth
+            key: password
+```
+
+The **`route`** decides which alerts go to which receiver:
+
+- **`groupBy`** bundles alerts with the same `alertname` and `instance` into one notification, so a busy node doesn't flood the inbox.
+- **`groupWait: 30s`** waits 30 seconds after the first alert in a group before sending, so related alerts can arrive in the same email.
+- **`groupInterval: 5m`** is how long to wait before sending an update when new alerts are added to a group that has already been notified.
+- **`repeatInterval: 12h`** resends a notification for an alert that is still firing. The child route for `HostHighCpuLoad` lowers this to 10 minutes.
+
+The operator automatically adds a `namespace="monitoring"` matcher to this route, because the `AlertmanagerConfig` lives in the `monitoring` namespace. This is why the alert rule sets the `namespace: monitoring` label. Without it, the alert would never reach this route.
+
+The **`receivers`** section defines an `email` receiver that sends notifications through Gmail's SMTP server (`smtp.gmail.com:587`). The password is not written in the file. Instead, `authPassword` points to the `password` key of a Kubernetes Secret called `gmail-auth`.
 
 The Secret is defined in [email-secret.yaml](email-secret.yaml). The value must be base64-encoded. For Gmail, use an [app password](https://support.google.com/accounts/answer/185833) rather than the account password.
 
@@ -271,6 +312,11 @@ kubectl apply -f alert-manager-configuration.yaml
 ```
 
 Note that `email-secret.yaml` should not be committed with a real password in it.
+
+The operator merges the `AlertmanagerConfig` into the running Alertmanager configuration. We can check that it was picked up in the Alertmanager UI at http://localhost:9093 under **Status**, which shows the full generated config.
+
+![Alertmanager config updated with the email receiver](images/alert-manager-config-updated.png)
+*The generated config contains the receiver `monitoring/main-rules-alert-config/email` with Gmail's SMTP settings. The operator prefixes the name with the namespace and the name of the `AlertmanagerConfig`, and the password is hidden as `<secret>`.*
 
 ## 3. Test the alert with a CPU stress test
 
@@ -299,7 +345,24 @@ Back in Grafana, CPU usage for the `default` namespace climbs sharply while the 
 ![CPU spike during the stress test](images/cpu-test-trigger.png)
 *The CPU spike in the `default` namespace caused by the `cpu-test` pod.*
 
-While the load is above the 50% threshold, the `HostHighCpuLoad` rule in the Prometheus UI under **Alerts** goes from `INACTIVE` to `PENDING`, and then to `FIRING` if the load stays above the threshold for the full two minutes.
+As soon as the CPU usage of a node goes over 50%, the `HostHighCpuLoad` rule in the Prometheus UI under **Alerts** goes from `INACTIVE` to `PENDING`. The alert labels show which node it is (`instance`) and the current value.
+
+![Alert pending in Prometheus](images/alert-prometheus.png)
+*The alert is `PENDING` for the node `192.168.4.207` with a CPU usage of about 98%. It has been active for 1 minute, so it hasn't reached the 2 minutes required by `for: 2m` yet.*
+
+When the load has stayed above the threshold for two minutes, the alert changes to `FIRING` and Prometheus sends it to Alertmanager.
+
+![Alert firing in Prometheus](images/alert-fired.png)
+*After 2 minutes above 50%, the alert is `FIRING`.*
+
+### Email notification
+
+Alertmanager matches the alert to the `email` route and, after the 30 second `groupWait`, sends the notification through Gmail.
+
+![Alert email in Gmail](images/alert-email.png)
+*The email from Alertmanager. The subject shows the state, the alert name and the instance, and the body lists the labels and annotations, with `{{ $value }}` in the description replaced by the actual CPU usage.*
+
+This confirms that the whole chain works: the `PrometheusRule` fires in Prometheus, Alertmanager routes it with the `AlertmanagerConfig`, and the email is sent using the credentials from the `gmail-auth` Secret. While the alert keeps firing, the email is repeated every 10 minutes because of the `repeatInterval` on the child route.
 
 Because the pod's restart policy is `Always`, the stress test starts again every time it finishes. Delete the pod when the test is done:
 
