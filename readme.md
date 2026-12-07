@@ -271,3 +271,38 @@ kubectl apply -f alert-manager-configuration.yaml
 ```
 
 Note that `email-secret.yaml` should not be committed with a real password in it.
+
+## 3. Test the alert with a CPU stress test
+
+To check that the alert rule works, we put load on the CPU on purpose. Before the test, the **Kubernetes / Compute Resources / Cluster** dashboard in Grafana shows a low baseline CPU usage across the cluster.
+
+![CPU usage before the stress test](images/cpu-stresstest-before.png)
+*Cluster CPU utilisation is under 5% before the test.*
+
+We start a pod that runs the `containerstack/cpustress` image. It keeps 4 CPU workers busy for 30 seconds at a time.
+
+```bash
+kubectl run cpu-test --image=containerstack/cpustress -- --cpu 4 --timeout 30s --metrics-brief
+```
+
+The `cpu-test` pod shows up next to the microservices in the `default` namespace.
+
+```bash
+kubectl get pod
+```
+
+![cpu-test pod running](images/cpu%20test.png)
+*The `cpu-test` pod is `Running` in the `default` namespace.*
+
+Back in Grafana, CPU usage for the `default` namespace climbs sharply while the stress test runs.
+
+![CPU spike during the stress test](images/cpu-test-trigger.png)
+*The CPU spike in the `default` namespace caused by the `cpu-test` pod.*
+
+While the load is above the 50% threshold, the `HostHighCpuLoad` rule in the Prometheus UI under **Alerts** goes from `INACTIVE` to `PENDING`, and then to `FIRING` if the load stays above the threshold for the full two minutes.
+
+Because the pod's restart policy is `Always`, the stress test starts again every time it finishes. Delete the pod when the test is done:
+
+```bash
+kubectl delete pod cpu-test
+```
