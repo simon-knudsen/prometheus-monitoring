@@ -5,13 +5,13 @@ metadata:
   namespace: monitoring
 spec:
   receivers:
-  - name: 'email'
-    emailConfigs:
-    - to: 'nana.janashia@nnsoftware.at'
-      from: 'nana.janashia@nnsoftware.at'
-      smarthost: 'smtp.gmail.com:587'
-      authUsername: 'nana.janashia@nnsoftware.at'
-      authIdentity: 'nana.janashia@nnsoftware.at'
-      authPassword:
-        name: gmail-auth
-        key: password
+    - name: "email"
+      emailConfigs:
+        - to: "shknud@gmail.com"
+          from: "shknud@gmail.com"
+          smarthost: "smtp.gmail.com:587"
+          authUsername: "shknud@gmail.com"
+          authIdentity: "shknud@gmail.com"
+          authPassword:
+            name: gmail-auth
+            key: password

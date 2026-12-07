@@ -131,9 +131,143 @@ kubectl port-forward svc/monitoring-grafana 8080:80 -n monitoring &
 kubectl port-forward svc/monitoring-kube-prometheus-alertmanager 9093:9093 -n monitoring &
 ```
 
-Grafana's username is `admin`. Get the password with:
+`kubectl port-forward` keeps running in the terminal and prints a line for every connection it handles.
+
+![Port-forwarding to Prometheus](images/port%20forwarding.png)
+*Local port 9090 is forwarded to the Prometheus Service in the cluster.*
+
+### Prometheus
+
+With the port-forward running, the Prometheus UI is available at http://localhost:9090. From here we can run PromQL queries, see alerts and check the status of the server.
+
+![Prometheus UI](images/prometheus-UI.png)
+*The Prometheus query page.*
+
+Under **Status > Target health** we can see every endpoint Prometheus scrapes. The chart creates a `ServiceMonitor` for each component, such as the API server, kubelet, CoreDNS, kube-state-metrics, node-exporter, Grafana and Alertmanager, so the cluster is monitored without any extra configuration.
+
+![Prometheus targets](images/targets.png)
+*All targets discovered through the ServiceMonitors are `up`.*
+
+### Grafana
+
+Grafana is available at http://localhost:8080. The username is `admin`. Get the password with:
 
 ```bash
 kubectl --namespace monitoring get secrets monitoring-grafana \
   -o jsonpath="{.data.admin-password}" | base64 -d ; echo
 ```
+
+![Grafana home page](images/grafana.png)
+*The Grafana home page after logging in.*
+
+The chart comes with a Prometheus datasource and a set of ready-made dashboards for Kubernetes, Alertmanager, CoreDNS, etcd and Node Exporter, which are found under **Dashboards**.
+
+![Default Grafana dashboards](images/dashboards.png)
+*The dashboards that come with `kube-prometheus-stack`.*
+
+The **Kubernetes / Compute Resources / Cluster** dashboard gives an overview of CPU and memory usage, requests and limits across the whole cluster, broken down by namespace.
+
+![Cluster dashboard](images/cluster.png)
+*CPU and memory usage for the `default`, `kube-system` and `monitoring` namespaces.*
+
+The **Kubernetes / Compute Resources / Pod** dashboard drills down into a single pod. Here we look at one of the microservices and compare its CPU usage with its requests and limits.
+
+![Pod dashboard](images/pods.png)
+*CPU usage, throttling and quota for the `adservice` pod.*
+
+The **Node Exporter / Nodes** dashboard uses the metrics from node-exporter to show CPU, load, memory, disk and network for each worker node.
+
+![Node dashboard](images/nodes.png)
+*Host metrics for a single worker node.*
+
+---
+
+# Configure Alerting for our Application
+
+## Technologies used
+
+Prometheus, Kubernetes, Linux
+
+## Project description
+
+Configure the monitoring stack to notify us whenever CPU usage is over 50% or a Pod cannot start.
+
+- Configure alert rules in the Prometheus server
+- Configure Alertmanager with an email receiver
+
+## 1. Create an alert rule
+
+With the Prometheus Operator, alert rules are not added to a Prometheus config file. Instead, we create a `PrometheusRule` resource and the operator loads it into Prometheus for us. The rule is defined in [alert-rules.yaml](alert-rules.yaml).
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: main-rules
+  namespace: monitoring
+  labels:
+    app: kube-prometheus-stack
+    release: monitoring
+spec:
+  groups:
+  - name: main.rules
+    rules:
+    - alert: HostHighCpuLoad
+      expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100) > 50
+      for: 2m
+      labels:
+        severity: warning
+        namespace: monitoring
+      annotations:
+        description: "CPU load on host is over 50%\n Value = {{ $value }}\n Instance = {{ $labels.instance }}\n"
+        summary: "Host CPU load high"
+```
+
+A few things are worth pointing out:
+
+- **`expr`** calculates the CPU usage of each node as 100% minus the share of time the CPU is idle, and checks whether it is over 50%.
+- **`for: 2m`** means the condition must stay true for two minutes before the alert fires. This avoids alerts for short spikes.
+- **`labels`** are attached to the alert. `severity` can be used to route alerts, and `namespace` lets the alert match the Alertmanager configuration in the `monitoring` namespace.
+- **`release: monitoring`** in the metadata is required. Prometheus only loads `PrometheusRule` resources that match its `ruleSelector`, which is set to this label by the Helm chart. Without it the rule would be created but never loaded.
+
+We can check which label Prometheus is looking for with:
+
+```bash
+kubectl get prometheus -n monitoring monitoring-kube-prometheus-prometheus \
+  -o jsonpath='{.spec.ruleSelector}'
+```
+
+Then we apply the rule.
+
+```bash
+kubectl apply -f alert-rules.yaml
+```
+
+![PrometheusRule created](images/rule%20created.png)
+*The `main-rules` PrometheusRule is created in the cluster.*
+
+After a short while, the operator reloads Prometheus and the rule shows up under **Alerts** in the Prometheus UI. The state is `INACTIVE` because CPU usage is below 50%. It changes to `PENDING` when the threshold is crossed, and to `FIRING` once it has stayed above it for two minutes.
+
+![Alert rule in Prometheus](images/alert%20created%20in%20prometheus.png)
+*The `HostHighCpuLoad` rule loaded into Prometheus as part of the `main.rules` group.*
+
+## 2. Configure Alertmanager with an email receiver
+
+Prometheus decides when an alert fires, and Alertmanager decides who gets notified and how. With the operator, Alertmanager is configured with an `AlertmanagerConfig` resource, defined in [alert-manager-configuration.yaml](alert-manager-configuration.yaml).
+
+The configuration defines an `email` receiver that sends notifications through Gmail's SMTP server (`smtp.gmail.com:587`). The password is not written in the file. Instead, `authPassword` points to the `password` key of a Kubernetes Secret called `gmail-auth`.
+
+The Secret is defined in [email-secret.yaml](email-secret.yaml). The value must be base64-encoded. For Gmail, use an [app password](https://support.google.com/accounts/answer/185833) rather than the account password.
+
+```bash
+echo -n 'your-app-password' | base64
+```
+
+Then we apply the Secret and the Alertmanager configuration.
+
+```bash
+kubectl apply -f email-secret.yaml
+kubectl apply -f alert-manager-configuration.yaml
+```
+
+Note that `email-secret.yaml` should not be committed with a real password in it.
