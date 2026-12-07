@@ -369,3 +369,163 @@ Because the pod's restart policy is `Always`, the stress test starts again every
 ```bash
 kubectl delete pod cpu-test
 ```
+
+---
+
+# Configure Monitoring for a Third-Party Application
+
+## Technologies used
+
+Prometheus, Kubernetes, Redis, Helm, Grafana
+
+## Project description
+
+Monitor Redis by using a Prometheus exporter.
+
+- Deploy the Redis service in our cluster
+- Deploy the Redis exporter using a Helm chart
+- Configure alert rules for when Redis is down or has too many connections
+- Import a Grafana dashboard for Redis to visualize the monitoring data in Grafana
+
+## 1. The Redis service
+
+Redis is already running in the cluster. It was deployed together with the microservices from [config-microservices.yaml](config-microservices.yaml), where the cart service uses it to store shopping carts. It is reachable inside the cluster through the `redis-cart` Service on port `6379`.
+
+```bash
+kubectl get svc | grep redis
+```
+
+![redis-cart Service](images/redis.png)
+*The `redis-cart` Service is a `ClusterIP` Service listening on port `6379`.*
+
+Redis doesn't expose metrics in a format Prometheus understands. To monitor it, we need an exporter: a small service that connects to Redis, reads its stats and publishes them as Prometheus metrics on a `/metrics` endpoint.
+
+## 2. Deploy the Redis exporter with Helm
+
+The prometheus-community repository has a Helm chart for the Redis exporter. We configure it with [redis-values.yaml](redis-values.yaml).
+
+```yaml
+serviceMonitor:
+  enabled: true
+  labels:
+    release: monitoring
+
+redisAddress: redis://redis-cart:6379
+```
+
+- **`redisAddress`** tells the exporter which Redis instance to connect to. Here it is the `redis-cart` Service.
+- **`serviceMonitor.enabled: true`** makes the chart create a `ServiceMonitor` resource, so Prometheus finds the exporter automatically.
+- **`release: monitoring`** is the label Prometheus uses to select ServiceMonitors (its `serviceMonitorSelector`). Without it, the ServiceMonitor would be created but Prometheus would ignore it. This works the same way as the `ruleSelector` for alert rules.
+
+Then we install the chart.
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+
+helm install redis-exporter prometheus-community/prometheus-redis-exporter -f redis-values.yaml
+```
+
+![Redis exporter installed with Helm](images/redis%20exporter%20deployed.png)
+*The `redis-exporter` release is installed in the `default` namespace.*
+
+```bash
+helm ls
+```
+
+![Helm release list](images/helm%20chart.png)
+*The `redis-exporter` release has the status `deployed`.*
+
+The exporter runs as its own pod next to the microservices.
+
+```bash
+kubectl get pod
+```
+
+![Redis exporter pod running](images/redis%20exporter%20pod.png)
+*The `redis-exporter-prometheus-redis-exporter` pod is `Running`.*
+
+In the Prometheus UI under **Status > Target health**, a new target shows up for the ServiceMonitor created by the chart.
+
+![Redis exporter target in Prometheus](images/prometheus%20target.png)
+*The `redis-exporter-prometheus-redis-exporter` ServiceMonitor target is `UP`, and Prometheus scrapes the exporter on port `9121`.*
+
+## 3. Configure alert rules for Redis
+
+With the metrics in Prometheus, we can add alert rules for Redis. As before, they are defined in a `PrometheusRule`, in [redis-rules.yaml](redis-rules.yaml).
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: redis-rules
+  labels:
+    app: kube-prometheus-stack
+    release: monitoring
+spec:
+  groups:
+  - name: redis.rules
+    rules:
+    - alert: RedisDown
+      expr: redis_up == 0
+      for: 0m
+      labels:
+        severity: critical
+      annotations:
+        summary: Redis down (instance {{ $labels.instance }})
+        description: "Redis instance is down\n  VALUE = {{ $value }}\n  LABELS = {{ $labels }}"
+    - alert: RedisTooManyConnections
+      expr: redis_connected_clients / redis_config_maxclients * 100 > 90
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: Redis too many connections (instance {{ $labels.instance }})
+        description: "Redis has {{ $value }} connections\n  LABELS = {{ $labels }}"
+```
+
+- **`RedisDown`** uses the `redis_up` metric from the exporter, which is `1` when the exporter can reach Redis and `0` when it can't. With **`for: 0m`** the alert fires right away, because a database being down is critical.
+- **`RedisTooManyConnections`** fires when more than 90% of the maximum allowed client connections (`maxclients`) are in use for two minutes.
+
+These rules are based on the [Awesome Prometheus alerts](https://samber.github.io/awesome-prometheus-alerts/rules#redis) collection, which has ready-made rules for many common applications.
+
+```bash
+kubectl apply -f redis-rules.yaml
+kubectl get prometheusrule
+```
+
+![Redis rules applied](images/reddis%20rules%20applied.png)
+*The `redis-rules` PrometheusRule is created.*
+
+After the operator reloads Prometheus, both rules show up under **Alerts** in the `redis.rules` group.
+
+![Redis alert rules in Prometheus](images/reddis%20alerts%20in%20prometheus.png)
+*`RedisDown` and `RedisTooManyConnections` are loaded and `INACTIVE`.*
+
+## 4. Test the RedisDown alert
+
+To test the `RedisDown` rule, we stop Redis by scaling the `redis-cart` Deployment down to zero replicas.
+
+```bash
+kubectl scale deployment redis-cart --replicas=0
+```
+
+The exporter keeps running but can no longer reach Redis, so `redis_up` drops to `0`. Because the rule has `for: 0m`, the alert goes straight to `FIRING` without a `PENDING` phase.
+
+![RedisDown alert firing](images/redis%20down%20test.png)
+*`RedisDown` is `FIRING` with the value `0` for the exporter instance `192.168.2.94:9121`.*
+
+Afterwards, we bring Redis back up and the alert goes back to `INACTIVE`.
+
+```bash
+kubectl scale deployment redis-cart --replicas=1
+```
+
+## 5. Import a Grafana dashboard for Redis
+
+Instead of building a dashboard from scratch, we import a ready-made one from [grafana.com/grafana/dashboards](https://grafana.com/grafana/dashboards/). The Redis Exporter dashboard (ID `763`) is made for the metrics from this exporter.
+
+In Grafana, go to **Dashboards > New > Import**, enter the dashboard ID, and select the Prometheus datasource.
+
+![Redis dashboard in Grafana](images/redit%20dashboard%20import.png)
+*The Redis Exporter dashboard shows uptime, connected clients, memory usage, commands per second, network I/O and keys for the `redis-cart` instance. The short gap in the graphs is from the RedisDown test.*
